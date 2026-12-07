@@ -26,3 +26,4 @@ graphify-out/
 
 # impeccable 本地评审快照
 .impeccable/
+.agents/

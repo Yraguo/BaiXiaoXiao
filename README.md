@@ -52,6 +52,50 @@ npm test
 
 项目使用微信原生小程序语法，**没有任何第三方运行时依赖**，也不需要 `npm install`。
 
+## 网页端「北化一屏通」复现教程（`web/`）
+
+在根目录新增的 [`web/`](web/) 子项目将小程序的**课表（PDF 本机解析 + 正方直连）、二课、小鸮、我的**与**北化一屏通**（课表速览、北化在线 DDL、校园卡、校园跑、小鸮简报）整合为可直接运行的网页端超级入口。
+
+### 1. 环境准备
+- **Node.js**：建议 `v20+`（测试命令使用 `--experimental-strip-types`，需 Node 22+ 或支持 TypeScript 条带化的版本）
+- **macOS（可选，用于校园跑截图离线识图）**：系统内置 `/usr/bin/swift` 与 Apple `Vision` 框架（`VNRecognizeTextRequest`），无需额外安装 OCR 引擎或第三方 Key
+
+### 2. 安装与启动开发服务器
+
+```bash
+cd web
+npm install
+npm run dev
+```
+
+启动后浏览器访问：`http://localhost:5173/`
+
+- 在登录页点击「**直达北化一屏超级入口（含演示数据）**」即可一键进入北化一屏通。
+- 本地开发代理已内置三个 `/api/*` 路由（仅在 `npm run dev` 或 `npm run preview` 时生效）：
+  - `POST /api/buct-jw`：正方教务系统（`jwglxt.buct.edu.cn`）单连接会话直连抓取课表与考试（需校园网或北化 VPN）。
+  - `POST /api/buct-ecard`：北化官方网页版一卡通（`ecard.buct.edu.cn`）免微信直连查余额与近 7 天流水（AES-ECB/CBC + RSA 加密，密码仅在单次请求内存使用）。
+  - `POST /api/buct-run-ocr`：调用 macOS `Vision` 离线识别闪动校园（如「北京化工大学阳光跑」进度页）/ 红蜻蜓截图，提取已完成次数、目标次数（默认 40 次 / 80 km）与有效里程并同步到一屏。
+
+### 3. 生产构建与测试验证
+
+```bash
+cd web
+
+# 1) 核心回归测试（北化一屏通 / PDF 解析 / ecard 协议 / 闪动校园 OCR 解析）
+npm run test:onescreen
+
+# 2) 静态样式、声明顺序、模板引用、版权水印与小鸮 Agent 测试
+npm run test:css
+npm run test:order
+npm run test:refs
+npm run test:watermark
+npm run test:agent
+
+# 3) 生产构建（输出到 web/dist/）
+rm -rf dist && mkdir -p dist && npm run build
+npm run preview
+```
+
 ## 第二课堂
 
 按《北京化工大学本科生学生手册·学生事务管理制度》的口径做的一个本地账本：
