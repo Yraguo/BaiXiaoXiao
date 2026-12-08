@@ -1,20 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, ref } from 'vue';
 import { useDb } from '../stores/db.ts';
 import { guard } from '../services/guard.ts';
-import { JwWebView, isNativeWebView } from '../services/jwwebview.ts';
-import {
-  BUCT_COURSE_SELECTION_URL, BUCT_FREE_CLASSROOM_URL, BUCT_SCHOOL_SCHEDULE_URL,
-  campusCapabilities, campusUserBase, loadSelectionTargets, parseCourseCatalog, parseFreeClassrooms,
-  saveSelectionTargets, type CourseCatalogItem, type CourseSelectionTarget, type FreeClassroom
-} from '../services/campusData.ts';
+import { campusCapabilities, type FreeClassroom } from '../services/campusData.ts';
+import { requestBuctJwDirect, type BuctJwExamItem, type BuctJwPair } from '../services/pdfTimetable/index.ts';
 import { BUCT_CAMPUS_LANDMARKS, resolveCampusLandmark, searchCampusLandmarks, type CampusLandmark } from '../services/campusMap.ts';
 import { calculateFitness, type FitnessGender, type FitnessGrade } from '../services/fitnessScore.ts';
 import { discoverMotionVenues, queryMotionVenue, type MotionVenue, type VenueStatus } from '../services/motionVenue.ts';
 
 const emit = defineEmits<{ close: [] }>();
 const db = useDb();
-const panel = ref<'home' | 'map' | 'venues' | 'fitness' | 'rooms' | 'courses'>('home');
+const panel = ref<'home' | 'map' | 'venues' | 'fitness' | 'rooms' | 'grades' | 'exams'>('home');
 const capabilities = computed(() => campusCapabilities(db.profile?.schoolId));
 const status = ref('');
 
@@ -22,14 +18,15 @@ const tools = [
   { key: 'map', icon: '🗺️', name: '校园地图', desc: '离线示意图' },
   { key: 'venues', icon: '🏟️', name: '场馆状态', desc: 'MOTION 公开状态' },
   { key: 'fitness', icon: '🏃', name: '体测评分', desc: '本机估算' },
-  { key: 'rooms', icon: '🏫', name: '空闲教室', desc: '需登录教务' },
-  { key: 'courses', icon: '🎯', name: '选课工具', desc: '提交已关闭' }
+  { key: 'exams', icon: '📝', name: '考试安排', desc: '需登录教务' },
+  { key: 'grades', icon: '📊', name: '学业情况', desc: '绩点与学分' },
+  { key: 'rooms', icon: '🏫', name: '空闲教室', desc: '需登录教务' }
 ] as const;
 
 function available(key: typeof tools[number]['key']): boolean {
-  return key === 'rooms' ? capabilities.value.freeClassrooms
-    : key === 'courses' ? capabilities.value.courseCatalog
-      : !!capabilities.value[key];
+  return key === 'rooms' || key === 'grades' || key === 'exams'
+    ? capabilities.value.freeClassrooms
+    : !!capabilities.value[key];
 }
 function openTool(key: typeof tools[number]['key']): void {
   if (!available(key)) { db.notify('该高校暂未适配此功能'); return; }
@@ -108,7 +105,93 @@ const fitnessRows = computed(() => {
   ];
 });
 
-// ---------------- 教务只读采集 ----------------
+// ---------------- 教务账号（只存在内存里，刷新页面即消失） ----------------
+const jwUsername = ref('');
+const jwPassword = ref('');
+const jwSemester = ref(1);
+const jwBusy = ref(false);
+const jwError = ref('');
+/** 服务端返回的排查步骤，出错时直接展示，免得来回问 */
+const jwSteps = ref<string[]>([]);
+
+function readSteps(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => {
+    const rec = (item || {}) as Record<string, unknown>;
+    const name = String(rec.step || '');
+    const detail = String(rec.detail || rec.error || '');
+    if (detail) return name + '  ' + detail;
+    const rest = Object.entries(rec).filter(([k]) => k !== 'step').map(([k, v]) => k + '=' + String(v));
+    return name + '  ' + rest.join(' ');
+  }).filter(Boolean);
+}
+const jwReady = computed(() => jwUsername.value.trim() !== '' && jwPassword.value !== '');
+
+/** 当前周：按学期起始周一推算，夹在 1..总周数 */
+const weekNow = computed(() => {
+  const start = db.profile?.semesterStartMonday;
+  const total = Number(db.profile?.totalWeeks) || 18;
+  if (!start) return 1;
+  const startAt = new Date(String(start) + 'T00:00:00').getTime();
+  if (!Number.isFinite(startAt)) return 1;
+  const raw = Math.floor((Date.now() - startAt) / 604800000) + 1;
+  return Math.min(Math.max(raw, 1), total);
+});
+
+/** 学年起始年：学期从 9 月起算 */
+const xnmNow = computed(() => {
+  const start = db.profile?.semesterStartMonday;
+  const year = start ? Number(String(start).slice(0, 4)) : new Date().getFullYear();
+  return String(year);
+});
+
+function jwPayloadBase() {
+  return {
+    username: jwUsername.value.trim(),
+    password: jwPassword.value,
+    xnm: xnmNow.value,
+    semester: jwSemester.value
+  };
+}
+
+const WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+const PERIOD_PRESETS = [
+  { label: '第 1–2 节', periods: [1, 2] },
+  { label: '第 3–4 节', periods: [3, 4] },
+  { label: '第 5–6 节', periods: [5, 6] },
+  { label: '第 7–8 节', periods: [7, 8] },
+  { label: '第 9–10 节', periods: [9, 10] },
+  { label: '上午 1–4 节', periods: [1, 2, 3, 4] },
+  { label: '下午 5–8 节', periods: [5, 6, 7, 8] },
+  { label: '晚上 9–11 节', periods: [9, 10, 11] },
+  { label: '全天 1–11 节', periods: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] }
+];
+const weekOptions = computed(() => {
+  const total = Number(db.profile?.totalWeeks) || 18;
+  return Array.from({ length: Math.max(total, 18) }, (_, i) => '第 ' + (i + 1) + ' 周');
+});
+const roomWeek = ref(weekNow.value);
+const roomWeekday = ref(((new Date().getDay() + 6) % 7) + 1);
+const roomPeriod = ref(0);
+
+// ---------------- 考试安排 ----------------
+const examBusy = ref(false);
+const exams = ref<BuctJwExamItem[]>([]);
+
+async function queryExams(): Promise<void> {
+  if (!jwReady.value) { jwError.value = '先填学号和教务系统密码'; return; }
+  examBusy.value = true; jwError.value = ''; jwSteps.value = []; exams.value = [];
+  status.value = '正在登录教务系统并查询考试安排…';
+  const res = await guard('查询考试安排', requestBuctJwDirect({ ...jwPayloadBase(), action: 'exam' }), 90000,
+    { ok: false, kind: 'TIMEOUT', error: '查询超时，教务系统可能较慢，请稍后重试。' });
+  examBusy.value = false;
+  jwSteps.value = readSteps(res.steps);
+  if (!res.ok) { jwError.value = res.error || '查询失败'; status.value = ''; return; }
+  exams.value = res.exams || [];
+  status.value = exams.value.length ? '共 ' + exams.value.length + ' 场考试' : '这个学期还没有排考，或学期选错了。';
+}
+
+// ---------------- 空闲教室 ----------------
 const rooms = ref<FreeClassroom[]>([]);
 const roomKeyword = ref('');
 const roomBusy = ref(false);
@@ -116,87 +199,56 @@ const filteredRooms = computed(() => {
   const q = roomKeyword.value.trim().toLowerCase();
   return rooms.value.filter((item) => !q || [item.room, item.campus, item.building, item.type].some((x) => x.toLowerCase().includes(q)));
 });
-async function captureFreeClassrooms(): Promise<void> {
-  if (!isNativeWebView()) { loadDemoRooms(); status.value = '桌面预览已载入脱敏演示结果；APK 中可登录教务读取真实结果。'; return; }
-  roomBusy.value = true; status.value = '请在教务页面选择条件并查询，再点右下角「读取空闲教室」。';
-  const result = await guard('读取空闲教室页面', JwWebView.open({
-    url: BUCT_FREE_CLASSROOM_URL, title: '空闲教室查询', mode: 'campus', actionLabel: '读取空闲教室',
-    scrapeSelector: '#kbgrid,.ui-jqgrid-btable,table', allowExternal: true
-  }), 10 * 60 * 1000, { ok: false, reason: 'timeout' });
+
+async function queryFreeClassrooms(): Promise<void> {
+  if (!jwReady.value) { jwError.value = '先填学号和教务系统密码'; return; }
+  const preset = PERIOD_PRESETS[roomPeriod.value] || PERIOD_PRESETS[0];
+  roomBusy.value = true; jwError.value = ''; jwSteps.value = []; rooms.value = [];
+  status.value = '正在登录教务系统并查询空闲教室…';
+  const res = await guard('查询空闲教室', requestBuctJwDirect({
+    ...jwPayloadBase(),
+    action: 'freeroom',
+    weeks: [Number(roomWeek.value)],
+    weekdays: [Number(roomWeekday.value)],
+    periods: preset.periods
+  }), 90000, { ok: false, kind: 'TIMEOUT', error: '查询超时，教务系统可能较慢，请稍后重试。' });
   roomBusy.value = false;
-  if (!result.ok || !result.html) { status.value = result.reason === 'cancelled' ? '已关闭，未读取数据。' : '读取失败：' + (result.reason || '未找到结果表格'); return; }
-  rooms.value = parseFreeClassrooms(result.html);
-  status.value = rooms.value.length ? '已从当前教务结果读取 ' + rooms.value.length + ' 间教室。' : '没有识别到教室；请确认页面已经显示查询结果。';
-}
-function loadDemoRooms(): void {
-  rooms.value = [
-    { id: 'demo-1', room: '一教 A-203', campus: '昌平校区', building: '第一教学楼', type: '多媒体教室', capacity: '80' },
-    { id: 'demo-2', room: '二教 B-301', campus: '昌平校区', building: '第二教学楼', type: '普通教室', capacity: '60' },
-    { id: 'demo-3', room: '实验楼 A-315', campus: '昌平校区', building: '实验楼 A', type: '机房', capacity: '48' }
-  ];
-}
-
-const catalog = ref<CourseCatalogItem[]>([]);
-const courseQuery = ref('');
-const courseBusy = ref(false);
-const targets = ref<CourseSelectionTarget[]>([]);
-const visibleCourses = computed(() => {
-  const q = courseQuery.value.trim().toLowerCase();
-  return catalog.value.filter((item) => !q || [item.title, item.courseCode, item.className, item.teacher].some((x) => x.toLowerCase().includes(q))).slice(0, 100);
-});
-const userBase = computed(() => db.session && db.profile ? campusUserBase(db.profile.schoolId, db.session.accountId) : '');
-async function captureCourseCatalog(): Promise<void> {
-  if (!isNativeWebView()) { loadDemoCourses(); status.value = '桌面预览已载入脱敏演示目录；APK 中可登录教务读取真实目录。'; return; }
-  courseBusy.value = true; status.value = '请在全校课表页面查询，再点右下角「读取课程目录」。';
-  const result = await guard('读取课程目录页面', JwWebView.open({
-    url: BUCT_SCHOOL_SCHEDULE_URL, title: '全校课表查询', mode: 'campus', actionLabel: '读取课程目录',
-    scrapeSelector: '#kbgrid,.ui-jqgrid-btable,table', allowExternal: true
-  }), 10 * 60 * 1000, { ok: false, reason: 'timeout' });
-  courseBusy.value = false;
-  if (!result.ok || !result.html) { status.value = result.reason === 'cancelled' ? '已关闭，未读取数据。' : '读取失败：' + (result.reason || '未找到结果表格'); return; }
-  catalog.value = parseCourseCatalog(result.html);
-  status.value = catalog.value.length ? '已读取 ' + catalog.value.length + ' 个课程/教学班。' : '没有识别到课程；请确认页面已经显示查询结果。';
-}
-function loadDemoCourses(): void {
-  catalog.value = [
-    { id: 'demo-c1', title: '高等数学（A）', courseCode: 'MATH1001', className: '教学班 01', teacher: '教师A', credits: '5', time: '周一 1-2节', room: '一教 A-203', status: '有余量' },
-    { id: 'demo-c2', title: '大学物理', courseCode: 'PHYS1002', className: '教学班 02', teacher: '教师B', credits: '4', time: '周三 3-4节', room: '二教 B-301', status: '待开放' }
-  ];
-}
-async function addTarget(item: CourseCatalogItem): Promise<void> {
-  if (targets.value.some((target) => target.id === item.id)) { db.notify('这个教学班已在目标列表中'); return; }
-  if (targets.value.length >= 30) { db.notify('本机最多保存 30 个选课目标'); return; }
-  const added = { ...item, savedAt: new Date().toISOString() };
-  targets.value.push(added);
-  if (userBase.value) {
-    const saved = await guard('保存选课目标', saveSelectionTargets(userBase.value, targets.value).then(() => true), 8000, false);
-    if (!saved) { targets.value = targets.value.filter((target) => target !== added); db.notify('本机保存失败，请稍后重试'); return; }
-  }
-  db.notify('已保存目标；不会自动提交选课');
-}
-async function removeTarget(item: CourseSelectionTarget): Promise<void> {
-  const ok = await db.confirm({
-    title: '删除选课目标？', body: item.title + (item.className ? ' · ' + item.className : ''),
-    detail: '将删除 1 条本机目标记录，不会退课，也不会改变学校教务系统中的任何数据。删除后不可恢复。',
-    confirmText: '删除目标', danger: true
-  });
-  if (!ok) return;
-  const before = targets.value;
-  targets.value = targets.value.filter((target) => target.id !== item.id);
-  if (userBase.value) {
-    const saved = await guard('删除选课目标', saveSelectionTargets(userBase.value, targets.value).then(() => true), 8000, false);
-    if (!saved) { targets.value = before; db.notify('本机保存失败，目标未删除'); }
-  }
-}
-async function openSelectionPortal(): Promise<void> {
-  if (!isNativeWebView()) { db.notify('请在 APK 中打开教务选课页'); return; }
-  status.value = '只打开学校选课页面；百小鸮不会点击提交。';
-  await guard('打开选课页面', JwWebView.open({ url: BUCT_COURSE_SELECTION_URL, title: '学校选课页面', allowExternal: true }), 10 * 60 * 1000, { ok: false, reason: 'timeout' });
+  jwSteps.value = readSteps(res.steps);
+  if (!res.ok) { jwError.value = res.error || '查询失败'; status.value = ''; return; }
+  rooms.value = (res.rooms || []).map((item, index) => ({
+    id: 'room-' + index,
+    room: item.room,
+    campus: item.campus,
+    building: item.building,
+    type: item.type,
+    capacity: item.capacity
+  }));
+  status.value = rooms.value.length
+    ? '第 ' + roomWeek.value + ' 周 ' + WEEKDAY_LABELS[roomWeekday.value - 1] + ' ' + preset.label + '：' + rooms.value.length + ' 间空闲教室'
+    : '这个时段没有查到空闲教室，换个节次或星期再试。';
 }
 
-onMounted(async () => {
-  if (userBase.value) targets.value = await guard('读取选课目标', loadSelectionTargets(userBase.value), 8000, []);
-});
+// ---------------- 学业情况（绩点） ----------------
+const gradeBusy = ref(false);
+const gradePairs = ref<BuctJwPair[]>([]);
+const gradeTables = ref<string[][][]>([]);
+
+async function queryGrades(): Promise<void> {
+  if (!jwReady.value) { jwError.value = '先填学号和教务系统密码'; return; }
+  gradeBusy.value = true; jwError.value = ''; jwSteps.value = []; gradePairs.value = []; gradeTables.value = [];
+  status.value = '正在登录教务系统读取学业情况…';
+  const res = await guard('查询学业情况', requestBuctJwDirect({ ...jwPayloadBase(), action: 'grades' }), 90000,
+    { ok: false, kind: 'TIMEOUT', error: '查询超时，教务系统可能较慢，请稍后重试。' });
+  gradeBusy.value = false;
+  jwSteps.value = readSteps(res.steps);
+  if (!res.ok) { jwError.value = res.error || '查询失败'; status.value = ''; return; }
+  gradePairs.value = res.pairs || [];
+  gradeTables.value = res.tables || [];
+  status.value = gradePairs.value.length || gradeTables.value.length
+    ? '已读取学业情况（下方数值来自学校页面，未做二次计算）'
+    : '页面打开成功，但没有取到指标或表格——把诊断信息发给开发者。';
+}
+
 </script>
 
 <template>
@@ -256,23 +308,68 @@ onMounted(async () => {
         <div v-else class="ct-note">填写全部项目后自动计算。结果是本机辅助估算，不是学校或国家平台的正式认定。</div>
       </template>
 
+      <template v-else-if="panel === 'exams'">
+        <div class="ct-note">直接向教务查询考试安排，不用自己点菜单。学期按下面选的来。</div>
+        <div class="ct-form-grid">
+          <label><span>学号</span><input v-model="jwUsername" placeholder="教务系统学号" /></label>
+          <label><span>教务密码</span><input v-model="jwPassword" type="password" placeholder="仅本次查询使用" /></label>
+          <label><span>学期</span><select v-model.number="jwSemester"><option :value="1">第一学期</option><option :value="2">第二学期</option><option :value="3">小学期</option></select></label>
+        </div>
+        <button class="btn block" :disabled="examBusy" @click="queryExams">{{ examBusy ? '查询中…' : '查询考试安排' }}</button>
+        <div v-if="exams.length" class="ct-list">
+          <div v-for="(exam, i) in exams" :key="i" class="ct-row">
+            <div class="grow">
+              <b>{{ exam.name }}</b>
+              <span>{{ compactParts([exam.type, exam.time, exam.campus, exam.room]) }}</span>
+              <small>{{ compactParts([exam.seat ? '座位 ' + exam.seat : '', exam.form, exam.remark]) }}</small>
+            </div>
+          </div>
+        </div>
+        <div v-else class="empty small">尚未查询。填好账号后点查询。</div>
+        <div class="small muted">密码只随本次请求发给本机服务端，不入库、不写日志；关闭页面即清除。</div>
+      </template>
+
+      <template v-else-if="panel === 'grades'">
+        <div class="ct-note">数值来自教务「学业情况查询」页面，包含全部学期，学校已经算好，这里只做展示，不重新计算。</div>
+        <div class="ct-form-grid">
+          <label><span>学号</span><input v-model="jwUsername" placeholder="教务系统学号" /></label>
+          <label><span>教务密码</span><input v-model="jwPassword" type="password" placeholder="仅本次查询使用" /></label>
+        </div>
+        <button class="btn block" :disabled="gradeBusy" @click="queryGrades">{{ gradeBusy ? '读取中…' : '读取学业情况' }}</button>
+        <div v-if="gradePairs.length" class="ct-pairs">
+          <div v-for="pair in gradePairs" :key="pair.label" class="ct-pair"><span>{{ pair.label }}</span><b>{{ pair.value }}</b></div>
+        </div>
+        <div v-for="(table, ti) in gradeTables" :key="ti" class="ct-table-wrap">
+          <table class="ct-table"><tr v-for="(row, ri) in table" :key="ri"><td v-for="(cell, ci) in row" :key="ci">{{ cell }}</td></tr></table>
+        </div>
+        <div v-if="!gradePairs.length && !gradeTables.length" class="empty small">尚未读取。填好学号和密码后点上面的按钮。</div>
+        <div class="small muted">密码只随本次请求发给本机服务端，不入库、不写日志；关闭页面即清除。</div>
+      </template>
+
       <template v-else-if="panel === 'rooms'">
-        <div class="ct-note">请在打开的教务页面中选择学期、校区、周次、星期和节次并点击查询，出现结果后再读取。</div>
-        <div class="ct-form-grid"><label><span>筛选已读结果</span><input v-model="roomKeyword" placeholder="教学楼 / 教室 / 类型" /></label></div>
-        <button class="btn block" :disabled="roomBusy" @click="captureFreeClassrooms">{{ roomBusy ? '等待教务页面…' : '打开教务并读取查询结果' }}</button>
+        <div class="ct-note">选好周次、星期和节次，直接向教务查询，不用再自己点菜单。</div>
+        <div class="ct-form-grid">
+          <label><span>学号</span><input v-model="jwUsername" placeholder="教务系统学号" /></label>
+          <label><span>教务密码</span><input v-model="jwPassword" type="password" placeholder="仅本次查询使用" /></label>
+          <label><span>学期</span><select v-model.number="jwSemester"><option :value="1">第一学期</option><option :value="2">第二学期</option><option :value="3">小学期</option></select></label>
+        </div>
+        <div class="ct-form-grid">
+          <label><span>周次</span><select v-model.number="roomWeek"><option v-for="(w, i) in weekOptions" :key="i" :value="i + 1">{{ w }}</option></select></label>
+          <label><span>星期</span><select v-model.number="roomWeekday"><option v-for="(d, i) in WEEKDAY_LABELS" :key="i" :value="i + 1">{{ d }}</option></select></label>
+          <label><span>节次</span><select v-model.number="roomPeriod"><option v-for="(p, i) in PERIOD_PRESETS" :key="i" :value="i">{{ p.label }}</option></select></label>
+        </div>
+        <button class="btn block" :disabled="roomBusy" @click="queryFreeClassrooms">{{ roomBusy ? '查询中…' : '查询空闲教室' }}</button>
+        <div class="ct-form-grid"><label><span>在结果里筛选</span><input v-model="roomKeyword" placeholder="教学楼 / 教室 / 类型" /></label></div>
         <div v-if="rooms.length" class="ct-list"><div v-for="room in filteredRooms" :key="room.id" class="ct-row"><div class="grow"><b>{{ room.room }}</b><span>{{ compactParts([room.campus, room.building, room.type]) }}</span></div><em>{{ room.capacity ? room.capacity + ' 座' : '容量未知' }}</em></div></div>
-        <div v-else class="empty small">尚未读取结果。桌面预览会载入脱敏演示数据，APK 中读取你主动查询的教务结果。</div>
+        <div v-else class="empty small">尚未查询。填好账号后选条件点查询。</div>
+        <div class="small muted">密码只随本次请求发给本机服务端，不入库、不写日志；关闭页面即清除。</div>
       </template>
 
-      <template v-else-if="panel === 'courses'">
-        <div class="ct-warning"><b>真实自动提交暂未开放</b><span>学校规则与允许频率尚未明确。当前只读课程目录、保存精确目标并打开学校原页面，不发送选课 POST。</span></div>
-        <div v-if="targets.length" class="ct-targets"><div class="small muted">本机目标（{{ targets.length }}）</div><div v-for="target in targets" :key="target.id" class="ct-row"><div class="grow"><b>{{ target.title }}</b><span>{{ compactParts([target.courseCode, target.className, target.teacher]) }}</span></div><button class="btn sm danger" @click="removeTarget(target)">删除</button></div></div>
-        <div class="ct-search"><input v-model="courseQuery" placeholder="课程名 / 课程号 / 教师" /><button class="btn sm" :disabled="courseBusy" @click="captureCourseCatalog">{{ courseBusy ? '等待…' : '读取目录' }}</button></div>
-        <div v-if="catalog.length" class="ct-list"><div v-for="course in visibleCourses" :key="course.id" class="ct-row"><div class="grow"><b>{{ course.title }}</b><span>{{ compactParts([course.courseCode, course.className, course.teacher, course.time, course.room]) }}</span><small>{{ course.status || '状态以教务页面为准' }}</small></div><button class="btn sm ghost" @click="addTarget(course)">加入目标</button></div></div>
-        <div v-else class="empty small">尚未读取课程目录。</div>
-        <button class="btn block grey" style="margin-top: 10px" @click="openSelectionPortal">只打开学校选课页面</button>
-      </template>
-
+      <div v-if="jwError" class="card ct-message ct-error">{{ jwError }}</div>
+      <div v-if="jwSteps.length" class="card ct-diag">
+        <div class="ct-diag-title">诊断信息</div>
+        <div v-for="(line, i) in jwSteps" :key="i" class="ct-diag-line">{{ line }}</div>
+      </div>
       <div v-if="status" class="card ct-message">{{ status }}</div>
     </main>
   </div>
@@ -286,12 +383,24 @@ onMounted(async () => {
 .ct-body { flex: 1; overflow: auto; padding: 14px 14px calc(24px + var(--safe-b)); }
 .ct-hero { background: linear-gradient(140deg, var(--brand), #7257c8); color: #fff; padding: 18px; border-radius: 18px; display: flex; flex-direction: column; gap: 5px; }.ct-hero b { font-size: 19px; }.ct-hero span { font-size: 12px; opacity: .86; line-height: 1.6; }
 .ct-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 12px; }.ct-tile { text-align: left; padding: 14px; border-radius: 15px; background: var(--card); box-shadow: var(--shadow); color: var(--ink); display: flex; flex-direction: column; gap: 5px; }.ct-tile:last-child { grid-column: 1 / -1; }.ct-tile.disabled { opacity: .48; box-shadow: none; }.ct-icon { font-size: 25px; }.ct-tile b { font-size: 14px; }.ct-tile small { color: var(--muted); line-height: 1.4; }
+.ct-pairs { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 12px; }
+.ct-pair { padding: 10px 12px; border-radius: 12px; background: var(--card); box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 4px; }
+.ct-pair span { font-size: 11px; color: var(--muted); line-height: 1.3; }
+.ct-pair b { font-size: 17px; color: var(--brand); }
+.ct-table-wrap { margin-top: 12px; overflow-x: auto; border-radius: 12px; background: var(--card); box-shadow: var(--shadow); }
+.ct-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.ct-table td { padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.ct-table tr:last-child td { border-bottom: none; }
+.ct-table tr:first-child td { font-weight: 700; color: var(--ink); background: var(--soft); }
 .ct-note { margin-top: 12px; padding: 11px 12px; border-radius: 12px; background: var(--soft); color: var(--muted); font-size: 12px; line-height: 1.65; }
 .ct-search { display: flex; gap: 8px; margin-bottom: 10px; }.ct-search input { flex: 1; min-width: 0; }
 .ct-map { position: relative; height: 58vh; min-height: 410px; border-radius: 18px; overflow: hidden; background: linear-gradient(135deg,#e8f2e1,#f5ead4); border: 1px solid var(--line); }.ct-road { position: absolute; background: rgba(255,255,255,.72); border: 1px solid rgba(140,130,100,.18); }.ct-road-a { width: 12%; height: 120%; left: 52%; top: -10%; transform: rotate(-8deg); }.ct-road-b { width: 110%; height: 8%; left: -5%; top: 56%; transform: rotate(3deg); }.ct-mark { position: absolute; transform: translate(-50%,-50%); z-index: 2; max-width: 72px; padding: 4px 6px; border-radius: 8px; background: rgba(255,255,255,.94); color: #263238; font-size: 9px; box-shadow: 0 2px 7px rgba(20,30,40,.18); white-space: nowrap; }.ct-mark span { display: block; width: 8px; height: 8px; margin: 0 auto 2px; border-radius: 3px; background: #4e7bd6; }.ct-mark.kind-dorm span { background:#8b79c8; }.ct-mark.kind-dining span { background:#db8c35; }.ct-mark.kind-sports span { background:#2b9a74; }.ct-mark.active { outline: 3px solid var(--brand); z-index: 5; font-weight: 800; }.ct-mark.dim { opacity: .23; }.ct-north { position:absolute; right:10px; top:10px; padding:5px 8px; border-radius:9px; background:rgba(255,255,255,.86); font-size:11px; font-weight:800; }.ct-map-detail { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }.ct-map-detail span { color: var(--muted); font-size: 12px; }
 .ct-form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; margin: 12px 0; }.ct-form-grid label { display: flex; flex-direction: column; gap: 5px; font-size: 11px; color: var(--muted); }.ct-form-grid label:only-child { grid-column: 1 / -1; }.ct-form-grid input,.ct-form-grid select,.ct-search input { width:100%; padding:10px; border:1px solid var(--line); border-radius:10px; background:var(--field); color:var(--ink); }.ct-chips { display:flex; gap:7px; flex-wrap:wrap; margin-bottom:10px; }.ct-time { display:grid; grid-template-columns:1fr auto 1fr auto; gap:4px; align-items:center; }.ct-time i { font-style:normal; }
 .ct-fitness-result { margin-top: 12px; }.ct-total { display:flex; justify-content:space-between; align-items:center; }.ct-total strong { font-size:38px; color:var(--brand); }.ct-total b { padding:5px 10px; border-radius:999px; background:var(--tint); color:var(--brand); }.ct-score-rows { margin-top:10px; }.ct-score-rows div { display:flex; justify-content:space-between; padding:7px 0; border-top:1px solid var(--line); font-size:12px; }.ct-score-rows small { color:var(--muted); }
 .ct-list,.ct-targets,.ct-status-table { margin-top: 12px; }.ct-row { display:flex; gap:9px; align-items:center; padding:10px 0; border-bottom:1px solid var(--line); }.ct-row .grow { min-width:0; display:flex; flex-direction:column; gap:3px; }.ct-row b { font-size:13px; }.ct-row span,.ct-row small { font-size:11px; color:var(--muted); line-height:1.45; }.ct-row em { font-size:11px; color:var(--brand); font-style:normal; white-space:nowrap; }
-.ct-warning { padding:12px; border-radius:13px; background:#fff3dc; color:#704d16; display:flex; flex-direction:column; gap:4px; }.ct-warning span { font-size:11.5px; line-height:1.6; }.ct-message { margin-top:12px; font-size:12px; line-height:1.6; }.ct-status-head { display:flex; justify-content:space-between; gap:8px; padding:10px 0; }.ct-status-head span { color:var(--muted); font-size:11px; }.ct-slot { padding:9px 0; border-top:1px solid var(--line); }.ct-slot>b { font-size:12px; }.ct-slot>div { display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }.ct-state { padding:4px 7px; border-radius:8px; font-size:10px; background:var(--soft); }.state-available { color:#167447; background:#e4f6eb; }.state-occupied,.state-closed { color:#a33a32; background:#fde9e7; }
+.ct-warning { padding:12px; border-radius:13px; background:#fff3dc; color:#704d16; display:flex; flex-direction:column; gap:4px; }.ct-warning span { font-size:11.5px; line-height:1.6; }.ct-message { margin-top:12px; font-size:12px; line-height:1.6; }.ct-error { color:#a33a32; background:#fde9e7; border:1px solid #f3cfcb; }
+.ct-diag { margin-top:10px; font-size:11px; line-height:1.7; color:var(--muted); word-break:break-all; }
+.ct-diag-title { font-weight:700; color:var(--ink); margin-bottom:4px; }
+.ct-diag-line { padding:2px 0; border-top:1px dashed var(--line); }.ct-status-head { display:flex; justify-content:space-between; gap:8px; padding:10px 0; }.ct-status-head span { color:var(--muted); font-size:11px; }.ct-slot { padding:9px 0; border-top:1px solid var(--line); }.ct-slot>b { font-size:12px; }.ct-slot>div { display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }.ct-state { padding:4px 7px; border-radius:8px; font-size:10px; background:var(--soft); }.state-available { color:#167447; background:#e4f6eb; }.state-occupied,.state-closed { color:#a33a32; background:#fde9e7; }
 @media (max-width: 360px) { .ct-form-grid { grid-template-columns:1fr; }.ct-map { min-height:360px; } }
 </style>

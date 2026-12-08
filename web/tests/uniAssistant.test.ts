@@ -74,8 +74,8 @@ ok('历史记录具有可点击入口与独立查看面板', view.includes('aria
 // v2.67：语音输入已整条下线，Uni 只做文字对话。
 ok('界面不再提供语音输入按钮', !view.includes('aria-label="语音输入"') && !view.includes('listenVoice') && !view.includes('name="microphone"'));
 ok('界面不再保留系统键盘语音兜底', !view.includes('JwWebView.showKeyboard()') && !view.includes('请点击键盘上的麦克风'));
-ok('仍保留纯文字输入框与发送按钮', view.includes('ref="composerInput"') && view.includes('enterkeyhint="send"') && view.includes('和 Uni 说点什么'));
-ok('Uni 已成为独立底部页签并使用单星图标', main.includes("{ label: 'Uni', icon: 'star' }") && main.includes('<UniView v-else-if="db.activeTab === 2"'));
+ok('仍保留纯文字输入框与发送按钮', view.includes('ref="composerInput"') && view.includes('enterkeyhint="send"') && view.includes('和小鸮说点什么'));
+ok('Uni 已成为独立底部页签并使用单星图标', main.includes("{ label: '小鸮', icon: 'sparkles' }") && main.includes('<UniView v-else-if="db.activeTab === 2"'));
 ok('高风险操作使用统一确认框', view.includes('await db.confirm({') && view.includes('confirmation.confirmText'));
 
 console.log(`\nUni Assistant Test: ${pass} passed, ${fail} failed`);

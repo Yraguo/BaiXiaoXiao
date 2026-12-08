@@ -25,12 +25,35 @@ export interface BuctJwExamItem {
   remark: string;
 }
 
+export interface BuctJwRoomItem {
+  room: string;
+  building: string;
+  campus: string;
+  capacity: string;
+  type: string;
+}
+
+export interface BuctJwPair {
+  label: string;
+  value: string;
+}
+
 export interface BuctJwDirectResponse {
   ok: boolean;
   kind?: string;
   error?: string;
   courses?: RawCourseRow[];
   exams?: BuctJwExamItem[];
+  /** 空闲教室结果（action=freeroom） */
+  rooms?: BuctJwRoomItem[];
+  total?: number;
+  channel?: string;
+  /** 学业情况的「指标：数值」，school 已算好，前端原样展示 */
+  pairs?: BuctJwPair[];
+  /** 学业情况页面里的表格（每个表格是「行 × 单元格」） */
+  tables?: string[][][];
+  /** 诊断步骤，出错时给人看 */
+  steps?: Array<Record<string, unknown>>;
   term?: { xnm: string; xqm: string; semester: number; label: string } | null;
 }
 
@@ -56,7 +79,11 @@ export async function requestBuctJwDirect(payload: {
   password: string;
   xnm: string;
   semester: number;
-  action?: 'timetable' | 'exam' | 'probe';
+  action?: 'timetable' | 'exam' | 'probe' | 'grades' | 'freeroom';
+  /** 仅 action=freeroom：周次 / 星期 / 节次 */
+  weeks?: number[];
+  weekdays?: number[];
+  periods?: number[];
 }): Promise<BuctJwDirectResponse> {
   let resp: Response;
   try {

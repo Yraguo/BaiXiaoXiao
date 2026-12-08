@@ -83,13 +83,17 @@ async function handleBuctJw(req, res, next) {
         error: '北化教务系统响应超时（若不在校园网内，请先连接北化 VPN / WebVPN，或直接使用零联网的「PDF 课表导入」）',
         courses: [],
         exams: [],
+        rooms: [],
+        pairs: [],
+        tables: [],
         term: null
       });
     }, HARD_TIMEOUT_MS);
   });
 
   try {
-    const task = action === 'exam' ? 'exam' : 'timetable';
+    const TASKS = ['exam', 'grades', 'freeroom'];
+    const task = TASKS.includes(action) ? action : 'timetable';
     const result = await Promise.race([
       importTimetable({
         username: body.username,
@@ -97,6 +101,10 @@ async function handleBuctJw(req, res, next) {
         xnm: body.xnm,
         semester: body.semester,
         address: body.address,
+        // 空闲教室需要：周次 / 星期 / 节次（位掩码由服务端算）
+        weeks: Array.isArray(body.weeks) ? body.weeks : [],
+        weekdays: Array.isArray(body.weekdays) ? body.weekdays : [],
+        periods: Array.isArray(body.periods) ? body.periods : [],
         task
       }),
       timeout
@@ -109,6 +117,9 @@ async function handleBuctJw(req, res, next) {
       error: String(err?.message || '教务导入异常'),
       courses: [],
       exams: [],
+      rooms: [],
+      pairs: [],
+      tables: [],
       term: null
     });
   } finally {

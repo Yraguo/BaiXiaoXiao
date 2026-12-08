@@ -26,6 +26,8 @@ const {
 
 const { createSession } = require('./net');
 const { fetchExamList } = require('./exam');
+const { fetchGrades } = require('./grades');
+const { fetchFreeRooms } = require('./freeroom');
 
 const DEFAULT_LOGIN = 'https://jwglxt.buct.edu.cn/jwglxt/xtgl/login_slogin.html';
 
@@ -213,9 +215,26 @@ async function runOnce(params) {
       steps.push({ step: '3c-note', detail: '登录返回 302' + bouncedNote });
     }
 
-    // 考试查询：登录链路完全一致，只是登录后换接口
+    // 考试 / 学业情况 / 空闲教室：登录链路完全一致，只是登录后换接口
     if (params.task === 'exam') {
       return fetchExamList({ session, root, xnm, xqm, steps });
+    }
+
+    if (params.task === 'grades') {
+      return fetchGrades({ session, root, xnm, xqm, steps });
+    }
+
+    if (params.task === 'freeroom') {
+      return fetchFreeRooms({
+        session,
+        root,
+        xnm,
+        xqm,
+        weeks: params.weeks,
+        weekdays: params.weekdays,
+        periods: params.periods,
+        steps
+      });
     }
 
     // 4. 探活：区分「没权限」和「会话失效」
@@ -338,7 +357,10 @@ async function importTimetable(input) {
     xnm,
     xqm,
     semester,
-    task: source.task === 'exam' ? 'exam' : 'timetable'
+    task: ['exam', 'grades', 'freeroom'].includes(source.task) ? source.task : 'timetable',
+    weeks: Array.isArray(source.weeks) ? source.weeks : [],
+    weekdays: Array.isArray(source.weekdays) ? source.weekdays : [],
+    periods: Array.isArray(source.periods) ? source.periods : []
   };
 
   let steps = [];

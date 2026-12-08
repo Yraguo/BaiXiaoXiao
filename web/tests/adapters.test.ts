@@ -194,10 +194,11 @@ console.log('\n--- 校园工具 ---');
 
   const campusView = read('src/views/CampusToolsView.vue');
   const venueService = read('src/services/motionVenue.ts');
-  ok('删除选课目标统一走 db.confirm 二次确认', /removeTarget[\s\S]{0,400}db\.confirm\(/.test(campusView));
-  ok('选课界面明确阻断自动提交', /真实自动提交暂未开放/.test(campusView) && /不会点击提交/.test(campusView));
+  // 选课工具已按产品要求下线：这里反向钉住，避免以后被误加回来
+  ok('校园工具已移除选课入口', !/选课工具/.test(campusView) && !/panel === 'courses'/.test(campusView));
   ok('场馆请求限定 HTTPS 域名与路径白名单', /url\.origin !== new URL\(BASE\)\.origin/.test(venueService) && /allowedPaths/.test(venueService));
-  ok('校园数据采集不读取 Cookie 值和密码字段', !/getCookies|document\.cookie|type\s*=\s*["']password/i.test(campusView + venueService));
+  // 现在界面会主动让用户填教务密码（走本机中间件直连），但绝不能读 Cookie
+  ok('校园工具不读取 Cookie，密码只经本机服务端', !/getCookies|document\.cookie/i.test(campusView + venueService) && /requestBuctJwDirect/.test(campusView));
 }
 
 console.log('\n结果：' + pass + ' 通过 / ' + fails.length + ' 失败');
