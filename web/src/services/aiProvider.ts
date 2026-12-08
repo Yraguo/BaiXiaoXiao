@@ -1,7 +1,8 @@
 import { fetchTimed } from './cloudSync.ts';
 
 const ENV: Record<string, string | undefined> = (typeof import.meta !== 'undefined' && (import.meta as any).env) || {};
-export const AGENT_API_BASE = (ENV.VITE_AGENT_API_BASE || 'https://unimate3-ai-pages.pages.dev').replace(/\/+$/, '');
+const SAME_ORIGIN_PAGES = typeof window !== 'undefined' && window.location?.hostname?.endsWith('.pages.dev') ? window.location.origin : '';
+export const AGENT_API_BASE = (ENV.VITE_AGENT_API_BASE || SAME_ORIGIN_PAGES || 'https://unimate3-ai-pages.pages.dev').replace(/\/+$/, '');
 
 export type AIChatRole = 'user' | 'assistant';
 

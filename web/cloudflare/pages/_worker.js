@@ -21,6 +21,7 @@
  *  d) 其它路径一律交给静态资源（env.ASSETS）。
  */
 const UPSTREAM = 'https://unimate-sync.2025040140.workers.dev';
+const AI_UPSTREAM = 'https://unimate3-ai-pages.pages.dev';
 // v2.43 起还要转发账号 API（注册/登录/账号信息/备份读写）—— 它们一样必须挂在 pages.dev 上，
 // 否则手机上又会撞上"直连域名不通"那类问题。
 const API_PATHS = ['/health', '/v1/presign', '/v1/put', '/v1/get',
@@ -149,7 +150,7 @@ export default {
     if (API_PATHS.indexOf(url.pathname) < 0) return env.ASSETS.fetch(request);
 
     const rawOrigin = request.headers.get('Origin') || '';
-    const origin = pickOrigin(rawOrigin);
+    const origin = pickOrigin(rawOrigin) || (rawOrigin === url.origin ? rawOrigin : '');
     if (rawOrigin && !origin) return jsonError('来源不允许', 403, '');
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin, true) });
 
@@ -168,9 +169,10 @@ export default {
       // 走到这里的只剩 /v1/presign（请求体只有同步码 + 操作名）；密文走上面的 /v1/put、/v1/get
       body = await request.arrayBuffer();
     }
+    const targetBase = url.pathname === '/v1/agent/chat' ? AI_UPSTREAM : UPSTREAM;
     let upstream;
     try {
-      upstream = await fetch(UPSTREAM + url.pathname + url.search, { method: request.method, headers, body });
+      upstream = await fetch(targetBase + url.pathname + url.search, { method: request.method, headers, body });
     } catch (e) {
       return jsonError('同步服务暂时不可达', 502, origin);
     }

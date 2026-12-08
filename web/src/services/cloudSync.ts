@@ -23,7 +23,9 @@ export const SYNC_CONTENT_TYPE = 'application/vnd.unimate.sync+json';
  * 直接写 `import.meta.env.VITE_...` 会在导入模块时就抛 `Cannot read properties of undefined`）。
  */
 const ENV: Record<string, string | undefined> = (typeof import.meta !== 'undefined' && (import.meta as any).env) || {};
-export const SYNC_API_BASE = (ENV.VITE_SYNC_API_BASE || 'https://unimate3.pages.dev').replace(/\/+$/, '');
+const DEFAULT_SYNC_BASE = ENV.VITE_SYNC_API_BASE || 'https://unimate3.pages.dev';
+const SAME_ORIGIN_PAGES = typeof window !== 'undefined' && window.location?.hostname?.endsWith('.pages.dev') ? window.location.origin : '';
+export const SYNC_API_BASE = (ENV.VITE_SYNC_API_BASE || SAME_ORIGIN_PAGES || DEFAULT_SYNC_BASE).replace(/\/+$/, '');
 
 interface PresignReply { url: string; method: 'GET' | 'PUT'; expiresAt: string; headers?: Record<string, string> }
 
